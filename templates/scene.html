@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Neural network sample: a convolution finds edges</title>
+<style>
+  html,body{margin:0;height:100%;background:#0D1117;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+/* Convolution sample, original code. 18 s.
+   A 3x3 vertical-edge kernel slides over a 12x12 image (stride 1, no padding) -> 10x10 feature map,
+   then ReLU, then 2x2 max pooling -> 5x5. All numbers on screen are computed from the arrays below. */
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const W = ASPECT === '9:16' ? 1080 : 1920, H = ASPECT === '9:16' ? 1920 : 1080, PORTRAIT = H > W;
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const DURATION = 18, FPS = 30;
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const FONT = '"Inter","Helvetica Neue",Arial,sans-serif', MONO = '"JetBrains Mono","SF Mono",Menlo,Consolas,monospace';
+const C = { bg:'#0D1117', panel:'#151B24', grid:'#2A3442', ink:'#E6EDF3', sub:'#8B98A8',
+            pos:'#3DD6C6', neg:'#FF6B6B', window:'#FFD166', pool:'#B48CFF', link:'rgba(255,209,102,0.35)' };
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2, easeIn=u=>u*u*u;
+
+// ---------- data: a 12x12 image with a bright block and a bright bar ----------
+const N=12, K=3, M=N-K+1, P=M/2;
+const IMG = Array.from({length:N},(_,r)=>Array.from({length:N},(_,c)=>{
+  let v = 0.0;
+  if (c>=5 && c<=9 && r>=2 && r<=9) v = 1.0;           // bright block
+  if (c>=1 && c<=2 && r>=4 && r<=10) v = 0.6;          // dimmer bar on the left
+  return v;
+}));
+const KER = [[-1,0,1],[-1,0,1],[-1,0,1]];                 // responds to dark-to-bright change left -> right
+const OUT = Array.from({length:M},(_,i)=>Array.from({length:M},(_,j)=>{ let s=0; for(let a=0;a<K;a++) for(let b=0;b<K;b++) s+=KER[a][b]*IMG[i+a][j+b]; return Math.round(s*100)/100; }));
+const RELU = OUT.map(r=>r.map(v=>Math.max(0,v)));
+const POOL = Array.from({length:P},(_,i)=>Array.from({length:P},(_,j)=>Math.max(RELU[2*i][2*j],RELU[2*i+1][2*j],RELU[2*i][2*j+1],RELU[2*i+1][2*j+1])));
+const MAXABS = 3;
+// visiting order: three teaching positions first (edge of the bar, edge of the block, inside the block), then row-major
+const DEMO = [[4,0],[4,3],[4,7]];
+const ORDER = DEMO.concat(Array.from({length:M*M},(_,k)=>[Math.floor(k/M),k%M]).filter(([r,c])=>!DEMO.some(([a,b])=>a===r&&b===c)));
+const RANK = Array.from({length:M},()=>Array(M).fill(0)); ORDER.forEach(([r,c],k)=>RANK[r][c]=k);
+
+// ---------- layout ----------
+const L = PORTRAIT ? {
+  img:{x:120,y:400,cell:56}, ker:{x:828,y:520,cell:58}, out:{x:120,y:1150,cell:44}, pool:{x:600,y:1150,cell:80},
+  title:{x:W/2,y:230}, eq:{x:W/2,y:1622}, leg:{x:600,y:1200,stack:true}
+} : {
+  img:{x:96,y:300,cell:44}, ker:{x:840,y:330,cell:80}, out:{x:1300,y:300,cell:48}, pool:{x:1300,y:300,cell:96},
+  title:{x:96,y:130}, eq:{x:960,y:700}, leg:{x:1300,y:826,stack:false}
+};
+
+let TEXTS=[];
+function text(str,x,y,{size=32,weight=600,color=C.ink,align='left',alpha=1,font=FONT}={}){
+  if(alpha<=0.01) return 0; ctx.save(); ctx.globalAlpha=alpha; ctx.font=`${weight} ${size}px ${font}`; ctx.fillStyle=color; ctx.textAlign=align; ctx.textBaseline='middle'; ctx.fillText(str,x,y);
+  const w=ctx.measureText(str).width; ctx.restore(); const x0=align==='center'?x-w/2:align==='right'?x-w:x; if(alpha>=0.45) TEXTS.push({text:str,x:x0,y:y-size*0.6,w,h:size*1.2}); return w;
+}
+function grey(v){ const g=Math.round(40+v*215); return `rgb(${g},${g},${g})`; }
+function diverge(v){ // negative -> coral, zero -> panel, positive -> teal
+  const u=clamp(Math.abs(v)/MAXABS); const base=[21,27,36]; const tgt = v>=0 ? [61,214,198] : [255,107,107];
+  const c=base.map((b,i)=>Math.round(lerp(b,tgt[i],Math.pow(u,0.7)))); return `rgb(${c[0]},${c[1]},${c[2]})`; }
+function gridCells(x,y,cell,rows,cols,colorAt,alpha=1,gap=3){
+  ctx.save(); ctx.globalAlpha=alpha;
+  for(let r=0;r<rows;r++) for(let c=0;c<cols;c++){ const col=colorAt(r,c); if(!col) continue; ctx.fillStyle=col; ctx.beginPath(); ctx.roundRect(x+c*cell+gap/2,y+r*cell+gap/2,cell-gap,cell-gap,Math.min(6,cell*0.12)); ctx.fill(); }
+  ctx.restore();
+}
+function frameRect(x,y,w,h,color,width,alpha=1,glow=0){ ctx.save(); ctx.globalAlpha=alpha; ctx.strokeStyle=color; ctx.lineWidth=width; if(glow){ctx.shadowColor=color; ctx.shadowBlur=glow;} ctx.strokeRect(x,y,w,h); ctx.restore(); }
+
+// sliding schedule: 3 slow positions with the arithmetic shown, then accelerate through the rest
+function slidePos(t){
+  if(t<2.6) return -1;
+  if(t<7.4) return Math.min(2, Math.floor((t-2.6)/1.6));
+  return Math.min(M*M-1, 3 + Math.floor((M*M-4)*easeIn(seg(t,7.4,11.6))));
+}
+
+function renderAt(t){
+  t=((t%DURATION)+DURATION)%DURATION; TEXTS=[];
+  ctx.setTransform(1,0,0,1,0,0); ctx.globalAlpha=1; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  // subtle dot grid
+  ctx.fillStyle='#1A212C'; for(let y=40;y<H;y+=40) for(let x=40;x<W;x+=40){ ctx.fillRect(x,y,2,2); }
+
+  const p = slidePos(t), done = p<0 ? 0 : p+1;
+  const phase = t<12.2 ? 'conv' : t<14.6 ? 'relu' : 'pool';
+  // title
+  const ta = PORTRAIT ? 'center' : 'left';
+  text(phase==='conv'?'A 3×3 filter slides over the image': phase==='relu'?'ReLU keeps only positive responses':'Max pooling keeps the strongest response',
+       L.title.x, L.title.y, {size:PORTRAIT?50:58, weight:800, align:ta, alpha:seg(t,0.3,0.9)});
+  text('Toy 12×12 image · vertical-edge filter · stride 1, no padding', L.title.x, L.title.y+(PORTRAIT?62:60), {size:PORTRAIT?28:28, weight:500, color:C.sub, align:ta, alpha:seg(t,0.6,1.2)});
+
+  // input image
+  const I=L.img; const imgA=seg(t,0.4,1.2);
+  text('Input', I.x, I.y-30, {size:30, weight:700, color:C.sub, alpha:imgA});
+  gridCells(I.x,I.y,I.cell,N,N,(r,c)=>grey(IMG[r][c]),imgA);
+  // kernel
+  const Kp=L.ker; const kerA=seg(t,1.2,1.9);
+  text(PORTRAIT?'Filter':'Filter (kernel)', Kp.x, Kp.y-30, {size:30, weight:700, color:C.sub, alpha:kerA});
+  gridCells(Kp.x,Kp.y,Kp.cell,K,K,(r,c)=>diverge(KER[r][c]*2.2),kerA,6);
+  for(let r=0;r<K;r++) for(let c=0;c<K;c++) text(String(KER[r][c]), Kp.x+(c+0.5)*Kp.cell, Kp.y+(r+0.5)*Kp.cell, {size:34, weight:800, align:'center', font:MONO, alpha:kerA});
+
+  // output feature map (conv phase and relu phase)
+  const O = L.out;
+  const showOut = phase!=='pool' || t<15.0;
+  const outFade = 1 - seg(t,14.6,15.0);
+  if(showOut){
+    text(phase==='relu'?'Feature map after ReLU':'Feature map', O.x, O.y-30, {size:30, weight:700, color:C.sub, alpha:seg(t,2.2,2.8)*outFade});
+    gridCells(O.x,O.y,O.cell,M,M,(r,c)=>'#1A212C',seg(t,2.2,2.8)*outFade);
+    const reluU = ease(seg(t,12.4,13.6));
+    gridCells(O.x,O.y,O.cell,M,M,(r,c)=>{ const k=RANK[r][c]; if(k>=done) return null; const v = lerp(OUT[r][c], RELU[r][c], reluU); return diverge(v); }, outFade);
+  }
+  // sliding window + projection lines + arithmetic
+  if(phase==='conv' && p>=0){
+    const [r,c]=ORDER[p];
+    const wx=I.x+c*I.cell, wy=I.y+r*I.cell, ws=K*I.cell;
+    const ox=O.x+c*O.cell, oy=O.y+r*O.cell;
+    ctx.save(); ctx.strokeStyle=C.link; ctx.lineWidth=2;
+    for(const [ax,ay] of [[wx,wy],[wx+ws,wy],[wx,wy+ws],[wx+ws,wy+ws]]){ ctx.beginPath(); ctx.moveTo(ax,ay); ctx.lineTo(ox+O.cell/2, oy+O.cell/2); ctx.stroke(); }
+    ctx.restore();
+    frameRect(wx,wy,ws,ws,C.window,5,1,16);
+    frameRect(ox+1,oy+1,O.cell-2,O.cell-2,C.window,4,1,12);
+    if(p<3){
+      // show the nine products and their sum for the first three positions
+      // kernel = (right column) - (left column), so the sum of nine products reduces to two column sums
+      const R=[0,1,2].map(a=>IMG[r+a][c+2]), Lc=[0,1,2].map(a=>IMG[r+a][c]);
+      const fmt=v=>String(Math.round(v*10)/10);
+      const sum=R.reduce((x,y)=>x+y,0)-Lc.reduce((x,y)=>x+y,0);
+      const eq = `(${R.map(fmt).join('+')}) − (${Lc.map(fmt).join('+')}) = ${sum.toFixed(1)}`;
+      const ea = seg(t, 2.6+p*1.6+0.2, 2.6+p*1.6+0.5);
+      text('Multiply overlapping numbers, then add:', L.eq.x, L.eq.y, {size:PORTRAIT?30:30, weight:600, color:C.sub, align:'center', alpha:ea});
+      text(eq, L.eq.x, L.eq.y+48, {size:30, weight:700, color:C.window, align:'center', font:MONO, alpha:ea});
+    } else {
+      const fa = seg(t,7.4,7.9)*(1-seg(t,11.6,12.0));
+      text('Same filter, every position', L.eq.x, L.eq.y, {size:PORTRAIT?32:32, weight:700, color:C.window, align:'center', alpha:fa});
+      text(`${done} / ${M*M} outputs`, L.eq.x, L.eq.y+48, {size:30, weight:600, color:C.sub, align:'center', font:MONO, alpha:fa});
+    }
+  }
+  // legend
+  const legA = seg(t,3.0,3.6)*(1-seg(t,14.6,15.0));
+  const lx = L.leg.x, ly = L.leg.y, l2x = L.leg.stack ? lx : lx+230, l2y = L.leg.stack ? ly+50 : ly;
+  if(!(PORTRAIT && t>=14.6)){
+  ctx.save(); ctx.globalAlpha=legA; ctx.fillStyle=C.neg; ctx.fillRect(lx,ly-13,26,26); ctx.fillStyle=C.pos; ctx.fillRect(l2x,l2y-13,26,26); ctx.restore();
+  text('bright → dark', lx+38, ly, {size:26, weight:600, color:C.ink, alpha:legA});
+  text('dark → bright', l2x+38, l2y, {size:26, weight:600, color:C.ink, alpha:legA}); }
+  // relu caption
+  const ra = seg(t,12.4,12.9)*(1-seg(t,14.4,14.8));
+  text('Negative values → 0', L.eq.x, L.eq.y, {size:32, weight:700, color:C.pos, align:'center', alpha:ra});
+  text('ReLU(x) = max(0, x)', L.eq.x, L.eq.y+48, {size:30, weight:600, color:C.sub, align:'center', font:MONO, alpha:ra});
+
+  // pooling: 10x10 -> 5x5, windows sweep then collapse
+  if(t>=14.6){
+    const Pp = L.pool; const pa = seg(t,14.8,15.4);
+    // portrait: pool grid sits beside the shrinking map; landscape: replaces it at 2x cell size
+    const k = Math.floor(clamp((t-15.0)/2.0)*P*P);
+    text('Pooled 5×5', Pp.x, Pp.y-30, {size:30, weight:700, color:C.sub, alpha:pa});
+    gridCells(Pp.x,Pp.y,Pp.cell,P,P,(r,c)=>'#1A212C',pa);
+    gridCells(Pp.x,Pp.y,Pp.cell,P,P,(r,c)=>{ if(r*P+c>k) return null; return diverge(POOL[r][c]); },pa);
+    for(let r=0;r<P;r++) for(let c=0;c<P;c++) if(r*P+c<=k) text(POOL[r][c].toFixed(1), Pp.x+(c+0.5)*Pp.cell, Pp.y+(r+0.5)*Pp.cell, {size:Pp.cell>80?28:20, weight:700, align:'center', font:MONO, color:'#0D1117', alpha:pa*(POOL[r][c]>0.5?1:0)});
+    if(k<P*P){ const r=Math.floor(k/P), c=k%P; frameRect(Pp.x+c*Pp.cell,Pp.y+r*Pp.cell,Pp.cell,Pp.cell,C.pool,5,pa,14); }
+    const qa = seg(t,15.2,15.7);
+    text('Each 2×2 block → its maximum', L.eq.x, L.eq.y, {size:32, weight:700, color:C.pool, align:'center', alpha:qa});
+    text('Smaller map, same edges', L.eq.x, L.eq.y+48, {size:30, weight:600, color:C.sub, align:'center', alpha:qa});
+  }
+  const f=Math.max(1-seg(t,0,0.3), seg(t,17.6,18)); if(f>0){ ctx.globalAlpha=f; ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1; }
+}
+
+window.__scene = { duration:DURATION, fps:FPS, width:W, height:H, renderAt,
+  ready:(document.fonts?document.fonts.ready:Promise.resolve()),
+  events:[{t:0.4,sfx:'grid_in',gain:0.4},{t:1.2,sfx:'pop',gain:0.5},{t:2.6,sfx:'tick',gain:0.5},{t:4.2,sfx:'tick',gain:0.5},{t:5.8,sfx:'tick',gain:0.5},
+          {t:7.4,sfx:'scan_accelerate',gain:0.6},{t:12.4,sfx:'filter_snap',gain:0.5},{t:15.0,sfx:'collapse',gain:0.6}],
+  texts:(t)=>{renderAt(t); return TEXTS.slice();} };
+if(Q.get('capture')!=='1'){ const t0=performance.now(); const loop=(n)=>{renderAt(((n-t0)/1000)%DURATION); requestAnimationFrame(loop);}; requestAnimationFrame(loop); }
+else renderAt(0);
+</script>
+</body>
+</html>

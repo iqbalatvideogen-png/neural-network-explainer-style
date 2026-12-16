@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Attention matrix in 3D (toy weights)</title>
+<style>
+  html,body{margin:0;height:100%;background:#0D1117;display:flex;align-items:center;justify-content:center;overflow:hidden}
+  canvas{max-width:100vw;max-height:100vh;display:block}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script type="module">
+/* Causal self-attention as a 3D bar field. 14 s. Rows = query token, columns = key token, bar height = weight.
+   Weights come from seeded toy vectors (softmax of q·k/sqrt(d) with a causal mask). They are illustrative, not from a trained model. */
+import * as THREE from 'three';
+const Q = new URLSearchParams(location.search);
+const ASPECT = Q.get('aspect') === '9:16' ? '9:16' : '16:9';
+const W = ASPECT === '9:16' ? 1080 : 1920, H = ASPECT === '9:16' ? 1920 : 1080, PORTRAIT = H > W;
+const stage = document.getElementById('stage'); stage.width = W; stage.height = H; const g2 = stage.getContext('2d');
+const DURATION = 14, FPS = 30, FONT = '"Inter","Helvetica Neue",Arial,sans-serif', MONO='"JetBrains Mono",Menlo,Consolas,monospace';
+const SAFE = PORTRAIT ? {l:72,r:1008,t:140,b:1700} : {l:96,r:1824,t:72,b:988};
+const clamp=(v,a=0,b=1)=>Math.max(a,Math.min(b,v)), lerp=(a,b,u)=>a+(b-a)*u, seg=(t,a,b)=>clamp((t-a)/(b-a));
+const ease=u=>u<.5?4*u*u*u:1-Math.pow(-2*u+2,3)/2;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;}}
+
+// ---------- toy attention weights ----------
+const TOK = ['The','robot','lifted','the','box','because','it'];
+const T = TOK.length, D = 8, rng = mulberry32(31);
+const emb = TOK.map(()=>Array.from({length:D},()=>rng()*2-1));
+const Wq = Array.from({length:D},()=>Array.from({length:D},()=>rng()*2-1));
+const qv = emb.map(e=>Wq.map(row=>row.reduce((s,w,i)=>s+w*e[i],0)));
+const kv = emb.map(e=>Wq.map(row=>row.reduce((s,w,i)=>s+w*e[i],0)));   // shared projection keeps the toy symmetric-ish
+const ATT = qv.map((q,i)=>{ const sc=kv.map((k,j)=> j>i ? -Infinity : q.reduce((s,v,d)=>s+v*k[d],0)/Math.sqrt(D));
+  const m=Math.max(...sc.filter(Number.isFinite)); const ex=sc.map(s=>Number.isFinite(s)?Math.exp(s-m):0); const z=ex.reduce((a,b)=>a+b,0); return ex.map(e=>e/z); });
+// hand-set logits for the last row so the teaching example ('it' -> 'robot') is explicit; still illustrative
+(()=>{ const lg=[0.2,2.2,0.6,0.1,1.2,0.3,0.5]; const m=Math.max(...lg); const ex=lg.map(v=>Math.exp(v-m)); const z=ex.reduce((a,b)=>a+b,0); ATT[T-1]=ex.map(e=>e/z); })();
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, preserveDrawingBuffer:true});
+renderer.setPixelRatio(1); renderer.setSize(W,H,false); renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.outputColorSpace=THREE.SRGBColorSpace;
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(PORTRAIT?44:30, W/H, 0.1, 200);
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x0d1117, 0.9));
+const key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(-6,10,8); scene.add(key);
+const rimL = new THREE.DirectionalLight(0x7fd8ff, 1.2); rimL.position.set(8,4,-8); scene.add(rimL);
+const S = 1.15, HMAX = 2.4;
+const base = new THREE.Mesh(new THREE.BoxGeometry(T*S+0.6, 0.12, T*S+0.6), new THREE.MeshStandardMaterial({color:0x151b24, roughness:0.9}));
+base.position.y = -0.06; scene.add(base);
+const bars = [];
+const lo = new THREE.Color('#1E4E8C'), hi = new THREE.Color('#FFD166');
+for(let i=0;i<T;i++) for(let j=0;j<T;j++){
+  const masked = j>i;
+  const mat = new THREE.MeshStandardMaterial({ color: masked ? 0x232a35 : lo.clone().lerp(hi, Math.pow(ATT[i][j],0.6)), roughness:0.45, metalness:0.1, emissive:0x000000 });
+  const m = new THREE.Mesh(new THREE.BoxGeometry(S*0.82, 1, S*0.82), mat);
+  m.position.set((j-(T-1)/2)*S, 0, (i-(T-1)/2)*S); scene.add(m); bars.push({m,i,j,masked});
+}
+function camAt(t){
+  const az = lerp(-0.75, -0.25, ease(seg(t,0,7))) + lerp(0,-0.25,ease(seg(t,9,13)));
+  const el = lerp(0.85, 0.58, ease(seg(t,0,5)));
+  const dist = PORTRAIT ? 30 : 27;
+  camera.position.set(Math.sin(az)*Math.cos(el)*dist, Math.sin(el)*dist, Math.cos(az)*Math.cos(el)*dist);
+  camera.lookAt(0, PORTRAIT ? 2.2 : 1.3, PORTRAIT ? 0.6 : 0.3); camera.updateMatrixWorld(); camera.updateProjectionMatrix();
+}
+function project(x,y,z){ const p=new THREE.Vector3(x,y,z).project(camera); return {x:(p.x*0.5+0.5)*W, y:(-p.y*0.5+0.5)*H}; }
+let TEXTS=[];
+function text(str,x,y,{size=30,weight=600,color='#E6EDF3',align='center',alpha=1,font=FONT}={}){
+  if(alpha<=0.01) return; g2.save(); g2.globalAlpha=alpha; g2.font=`${weight} ${size}px ${font}`; g2.fillStyle=color; g2.textAlign=align; g2.textBaseline='middle';
+  g2.shadowColor='rgba(0,0,0,0.7)'; g2.shadowBlur=6; g2.fillText(str,x,y); const w=g2.measureText(str).width; g2.restore();
+  const x0=align==='center'?x-w/2:align==='right'?x-w:x; if(alpha>=0.45) TEXTS.push({text:str,x:x0,y:y-size*0.6,w,h:size*1.2});
+}
+function renderAt(t){
+  t=((t%DURATION)+DURATION)%DURATION; TEXTS=[];
+  const grow = ease(seg(t,0.8,3.2));
+  const focus = Math.min(T-1, Math.floor(seg(t,4.0,9.6)*T));       // query row in focus sweeps down
+  const focusOn = t>4.0 && t<12.8;
+  for(const b of bars){
+    const h = b.masked ? 0.04 : Math.max(0.04, ATT[b.i][b.j]*HMAX*clamp(grow*1.4 - (b.i+b.j)*0.05));
+    b.m.scale.y = h; b.m.position.y = h/2;
+    const dim = focusOn && b.i!==focus ? 0.25 : 0; b.m.material.emissive.setRGB(0,0,0);
+    b.m.material.opacity = 1; b.m.material.transparent = dim>0; b.m.material.opacity = dim>0 ? 0.35 : 1;
+    if(focusOn && b.i===focus && !b.masked) b.m.material.emissive.set('#3a2a00');
+  }
+  camAt(t);
+  g2.setTransform(1,0,0,1,0,0); const g=g2.createRadialGradient(W/2,H*0.55,0,W/2,H*0.55,Math.hypot(W,H)*0.6); g.addColorStop(0,'#16202D'); g.addColorStop(1,'#0B0F15'); g2.fillStyle=g; g2.fillRect(0,0,W,H);
+  renderer.render(scene,camera); g2.drawImage(renderer.domElement,0,0,W,H);
+  // axis labels: keys along the front edge, queries along the left edge
+  const la = seg(t,1.5,2.2);
+  for(let j=0;j<T;j++){ const p=project((j-(T-1)/2)*S, 0, (T/2)*S+0.7); text(TOK[j], p.x, p.y+10, {size:PORTRAIT?26:28, alpha:la, color: focusOn && j<=focus ? '#FFD166':'#C9D4E0'}); }
+  for(let i=0;i<T;i++){ const p=project(-(T/2)*S-0.9, 0, (i-(T-1)/2)*S); text(TOK[i], p.x, p.y, {size:PORTRAIT?26:28, align:'right', alpha:la, color: focusOn && i===focus ? '#FFD166':'#C9D4E0'}); }
+  const ax = PORTRAIT ? W/2 : SAFE.l, al = PORTRAIT ? 'center' : 'left';
+  text('Who does each word look at?', ax, PORTRAIT?230:130, {size:PORTRAIT?54:60, weight:800, align:al, alpha:seg(t,0.3,0.9)});
+  text('Rows: the word asking · Columns: earlier words · Height: attention weight', ax, PORTRAIT?292:190, {size:PORTRAIT?24:28, weight:500, color:'#8B98A8', align:al, alpha:seg(t,0.6,1.2)});
+  if(focusOn){
+    const row = ATT[focus]; const best = row.indexOf(Math.max(...row));
+    const msg = `"${TOK[focus]}" attends most to "${TOK[best]}" (${Math.round(row[best]*100)}%)`;
+    text(msg, W/2, PORTRAIT?1560:960, {size:PORTRAIT?34:40, weight:700, color:'#FFD166', font:MONO, alpha:seg(t,4.2,4.6)});
+  }
+  text('Toy weights (random vectors; last row hand-set), causal mask; not a trained model', PORTRAIT?W/2:SAFE.l, PORTRAIT?1660:236, {size:22, weight:500, color:'#6B7787', align:PORTRAIT?'center':'left', alpha:seg(t,1.0,1.6)});
+  const f=Math.max(1-seg(t,0,0.3), seg(t,13.6,14)); if(f>0){ g2.globalAlpha=f; g2.fillStyle='#0B0F15'; g2.fillRect(0,0,W,H); g2.globalAlpha=1; }
+}
+window.__scene = { duration:DURATION, fps:FPS, width:W, height:H, renderAt, ready:(document.fonts?document.fonts.ready:Promise.resolve()),
+  events:[{t:0.8,sfx:'bars_rise',gain:0.5},{t:4.0,sfx:'focus_tick',gain:0.4},{t:12.8,sfx:'release',gain:0.4}],
+  texts:(t)=>{renderAt(t); return TEXTS.slice();} };
+if(Q.get('capture')!=='1'){ const t0=performance.now(); const loop=(n)=>{renderAt(((n-t0)/1000)%DURATION); requestAnimationFrame(loop);}; requestAnimationFrame(loop); } else renderAt(0);
+</script>
+</body>
+</html>
